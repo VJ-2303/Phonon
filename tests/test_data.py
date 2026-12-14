@@ -53,3 +53,52 @@ class TestData(unittest.TestCase):
                     shard.file.close()
                     shard.entries.close()
                     shard.data.close()
+
+    def test_speakers_and_variants(self):
+        turns = [dict(speaker=i, text=t) for i, t in zip("ABAB", fixture()["turns"])]
+        row = dict(source="candor", turns=turns)
+        self.assertIsNotNone(clean(row))
+        self.assertIsNone(clean(dict(row, unique_speaker_count=3)))
+        for bad in ["plain", {}, dict(speaker="C", text="Another person speaks here.")]:
+            self.assertIsNone(clean(dict(row, turns=turns + [bad])))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "in"
+            variant = dict(fixture(), turns=[t.upper() + "!" for t in fixture()["turns"]])
+            path.write_text(json.dumps(fixture()) + "\n" + json.dumps(variant))
+            self.assertEqual(prepare([path], Path(tmp)/"out")["duplicate"], 1)
+
+    def test_invalid_offsets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"train-1.bin").write_bytes(b"invalid")
+            (root/"train-1.idx").write_bytes(bytes(24))
+            ds = Dialogue(root, 32, 16)
+            with self.assertRaisesRegex(ValueError, "Invalid reply"):
+                ds.sample(1)
+            ds.shards[0].file.close()
+            ds.shards[0].data.close()
+            ds.shards[0].entries.close()
+
+    def test_bad_metadata(self):
+        for row in [None, {}, dict(source=None),
+                    dict(fixture(), source="sporc", speakers_recomputed=True, unique_speaker_count="2"),
+                    dict(fixture(), source="npr", category=12)]:
+            self.assertIsNone(clean(row))
+
+    def test_verify_shards(self):
+        from phonon.data import verify_shards
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "source"
+            src.write_text(json.dumps(fixture()))
+            out = root / "out"
+            prepare([src], out, 0)
+            self.assertEqual(verify_shards(out), {"train-1.bin": 12})
+            for suffix in ("idx", "long", "bin"):
+                path = out / ("train-1." + suffix)
+                raw = path.read_bytes()
+                for damaged in (raw[:-1], raw + raw[:1], b"\x00" * len(raw)):
+                    path.write_bytes(damaged)
+                    with self.assertRaises(ValueError):
+                        verify_shards(out)
+                path.write_bytes(raw)

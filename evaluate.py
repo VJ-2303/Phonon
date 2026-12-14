@@ -22,7 +22,7 @@ def recall(model, device, turns):
         row = prompt("A: What is my cat's name?\nB: ", device)
         answer, _ = settle_reply_wave(model, row, state, temperature=0)
         print(name, repr(answer))
-        correct += name.lower() in answer.lower()
+        correct += name.casefold() == answer.strip().casefold()
     print(f"Recall at {turns} turns {correct}/4")
 
 

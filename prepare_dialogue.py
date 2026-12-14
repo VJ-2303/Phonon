@@ -12,7 +12,7 @@ from pathlib import Path
 from phonon.data import ENTRY
 
 TIERS = {
-    1: "candor bnc2014 seamless swda sbcsae",
+    1: "candor bnc2014 seamless swda sbcsae datahive_us",
     2: "sporc npr",
     3: "casualconversation askmen askwomen relationships offmychest",
     4: "empathetic_dialogues samsum personachat msc esconv dailytalk",
@@ -28,23 +28,45 @@ BANNED = re.compile(
 
 
 def clean(row):
+    if not isinstance(row, dict) or not isinstance(row.get("source"), str):
+        return None
     source = row["source"].lower()
     tier = SOURCES.get(source)
     if not tier or row.get("bot"):
         return None
     if source == "seamless" and row.get("subset") != "Naturalistic":
         return None
-    if source == "sporc" and (row.get("speakers_recomputed") is not True or row.get("unique_speaker_count", 0) < 2):
+    if source == "sporc" and (row.get("speakers_recomputed") is not True or row.get("unique_speaker_count") != 2):
         return None
-    if tier == 2 and (not row.get("category") or re.search("tech|science|finance|news", row["category"], re.I)):
+    category = row.get("category")
+    if tier == 2 and (not isinstance(category, str) or not category.strip()
+                      or re.search("tech|science|finance|news", category, re.I)):
         return None
     if source == "open_subtitles" and (not row.get("contemporary") or row.get("genre") not in ("drama", "comedy")):
         return None
+    raw = row.get("turns")
+    if not isinstance(raw, list) or not raw or row.get("unique_speaker_count", 2) != 2:
+        return None
+    labelled = isinstance(raw[0], dict)
     turns = []
+    speakers = set()
     last = None
     for i, turn in enumerate(row["turns"]):
-        speaker, text = (turn["speaker"], turn["text"]) if isinstance(turn, dict) else (i % 2, turn)
-        if str(speaker).lower() == "automoderator" or re.search(r"[\x00-\x03]", text):
+        if labelled and isinstance(turn, dict):
+            speaker, text = turn.get("speaker"), turn.get("text")
+            if type(speaker) not in (str, int) or not str(speaker).strip():
+                return None
+            speaker = str(speaker).strip()
+        elif not labelled and isinstance(turn, str):
+            speaker, text = i % 2, turn
+        else:
+            return None
+        if not isinstance(text, str):
+            return None
+        speakers.add(speaker)
+        if len(speakers) > 2:
+            return None
+        if str(speaker).lower() == "automoderator" or re.search(r"[\x00-\x03\ud800-\udfff]", text):
             return None
         if tier == 4 and re.match(r"(your persona|partner.s persona|persona|summary):", text, re.I):
             continue
@@ -103,7 +125,10 @@ def read_sessions(stream, binary_source):
         raise ValueError("Truncated final session")
 
 
-def prepare(paths, dest, val_fraction=0.02, binary_source=None):
+def prepare(paths, dest, val_fraction=0.02, binary_source=None, *, input_splits=None):
+    if input_splits is not None and (set(input_splits) != set(paths) or
+                                     not set(input_splits.values()) <= {"train", "val"}):
+        raise ValueError("Provide a train or val split for every input")
     if not 0 <= val_fraction < 1:
         raise ValueError("Invalid validation fraction")
     dest.mkdir(parents=True, exist_ok=False)
@@ -129,10 +154,16 @@ def prepare(paths, dest, val_fraction=0.02, binary_source=None):
                     tier, turns = result
                     data, replies = serialize(turns)
                     digest = hashlib.blake2b(data, digest_size=16).digest()
-                    if not db.execute("INSERT OR IGNORE INTO seen VALUES (?)", (digest,)).rowcount:
+                    # Collapse case and punctuation variants while preserving turn boundaries.
+                    canonical = "\n".join(" ".join(re.findall(r"\w+", t.casefold())) for t in turns)
+                    key = hashlib.blake2b(canonical.encode(), digest_size=16).digest()
+                    if not db.execute("INSERT OR IGNORE INTO seen VALUES (?)", (key,)).rowcount:
                         counts["duplicate"] += 1
                         continue
-                    split = "val" if int.from_bytes(digest[:8], "big") < val_fraction * 2**64 else "train"
+                    if input_splits is not None:
+                        split = input_splits[path]
+                    else:
+                        split = "val" if int.from_bytes(digest[:8], "big") < val_fraction * 2**64 else "train"
                     base = f"{split}-{tier}"
                     out = writer(base + ".bin")
                     offset = out.tell()

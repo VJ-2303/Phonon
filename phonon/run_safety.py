@@ -168,3 +168,37 @@ class ActiveClock:
         if not stopped:
             self.last_break = self.elapsed
         return stopped
+
+
+class ThermalGuard:
+    """Sample between microbatches. A hot GPU must cool before work resumes."""
+    def __init__(self, read=temperature, now=time.monotonic, sleep=time.sleep):
+        self.read, self.now, self.sleep = read, now, sleep
+        self.next_check = 0.
+        self.peak = None
+        self.warned = False
+
+    def check(self, clock, log, synchronize):
+        if self.now() < self.next_check:
+            return
+        self.next_check = self.now() + 2
+        temp = self.read()
+        if temp is None:
+            if not self.warned:
+                log.warning("GPU temperature unavailable. Only scheduled rests are active.")
+                self.warned = True
+            return
+        self.peak = max(self.peak or 0, temp)
+        if temp < 78:
+            return
+        synchronize()
+        log.warning("GPU at %d C, pausing until at most 65 C", temp)
+        start = self.now()
+        while temp > 65:
+            self.sleep(2)
+            temp = self.read()
+            if temp is None or self.now() - start >= 180:
+                raise RuntimeError("Could not verify GPU cooldown. Resume from last completed save.")
+            self.peak = max(self.peak, temp)
+        clock.start += self.now() - start
+        log.info("GPU cooled to %d C", temp)

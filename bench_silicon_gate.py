@@ -1,6 +1,7 @@
 import argparse
+import logging
 import time
-from phonon.run_safety import temperature
+from phonon.run_safety import ActiveClock, ThermalGuard, temperature
 import torch
 
 def bench_gemm(name: str, fn, flops: int, warmup: int = 10, iters: int = 100):
@@ -20,6 +21,8 @@ def bench_gemm(name: str, fn, flops: int, warmup: int = 10, iters: int = 100):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, default=60)
+    parser.add_argument("--managed", action="store_true",
+                        help="Test training cooldowns separately from unrestricted sustained load")
     args = parser.parse_args()
     rates = {}
     assert torch.cuda.is_available(), "CUDA GPU not detected."
@@ -58,17 +61,27 @@ def main():
     bw = (50 * 2 * x.numel()) / ((time.perf_counter() - t0) * 1e9)
     print(f"Device copy bandwidth   : {bw:6.1f} GB/s")
 
-    end = time.monotonic() + args.seconds
+    clock = ActiveClock()
+    guard = ThermalGuard()
+    start = time.monotonic()
     peak = None
-    while time.monotonic() < end:
+    while clock.elapsed < args.seconds:
         for _ in range(64):
             _ = a @ b
         torch.cuda.synchronize()
         temp = temperature()
-        if temp is not None:
-            peak = max(peak or 0, temp)
-            if peak >= 82:
-                raise SystemExit(f"Thermal gate failed at {peak} C")
+        if temp is None:
+            raise SystemExit("Thermal gate unavailable: no GPU temperature reading")
+        peak = max(peak or 0, temp)
+        if peak >= 82:
+            raise SystemExit(f"Thermal gate failed at {peak} C")
+        if args.managed:
+            guard.check(clock, logging.getLogger(__name__), torch.cuda.synchronize)
+            if guard.peak and guard.peak >= 82:
+                raise SystemExit(f"Thermal gate failed at {guard.peak} C")
+    if args.managed:
+        print(f"Managed test, cooldown seconds: {time.monotonic() - start - clock.elapsed:.1f}")
+        peak = max(peak or 0, guard.peak or 0)
     print("Peak temperature (C)", peak if peak else "unverified")
     if rates.get("fp8", 0) > 2 * rates[torch.bfloat16]:
         print("Benchmark --enable-fp8 against BF16 on real training steps.")

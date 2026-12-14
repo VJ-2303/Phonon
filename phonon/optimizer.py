@@ -40,7 +40,7 @@ class HybridTurboMuonAdamW:
     """Groups identical-shape 2D mixing matrices across layers for batched 4-step
     Turbo-Muon spectral descent, paired with single-kernel CUDA AdamW(fused=True)."""
     def __init__(self, model, lr_muon=3e-3, lr_adam=6e-4, wd=0.01, compile_step=False):
-        self.transform = torch.compile(turbo_newton_schulz4) if compile_step else turbo_newton_schulz4
+        self.set_compilation(compile_step)
         self.shape_buckets = defaultdict(list)
         adam_params = []
         exclude = ("byte_emb", "rot_damp", "gate_proj", "omega", "cgl_", "inhib_", "step_size", "norm")
@@ -64,6 +64,9 @@ class HybridTurboMuonAdamW:
         self.adam = torch.optim.AdamW(
             adam_params, lr=lr_adam, betas=(0.9, 0.95), weight_decay=wd, fused=adam_params[0].is_cuda
         )
+
+    def set_compilation(self, enabled):
+        self.transform = torch.compile(turbo_newton_schulz4) if enabled else turbo_newton_schulz4
 
     def set_lr_scale(self, scale: float):
         self.lr_scale = scale
@@ -109,3 +112,13 @@ def maybe_enable_fp8_linear(model: torch.nn.Module):
         and min(mod.weight.shape) >= 256,
     )
     return model
+
+
+@torch.no_grad()
+def layer_gradient_norms(model):
+    """FP32 L2 norms before global clipping, collected only at log intervals."""
+    return torch.stack([
+        torch.linalg.vector_norm(torch.stack([
+            torch.linalg.vector_norm(p.grad) for p in block.parameters() if p.grad is not None
+        ])) for block in model.blocks
+    ])

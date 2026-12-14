@@ -4,6 +4,12 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 
+class AlignedRMSNorm(nn.RMSNorm):
+    """Keep FP32 master weights and match the input dtype for fused RMSNorm."""
+    def forward(self, x):
+        return F.rms_norm(x, self.normalized_shape, self.weight.to(x.dtype), self.eps)
+
+
 class DoubleGatedWaveFrontend(nn.Module):
     """Bias-free LFM2 Linear Input-Varying (LIV) short causal conv (O(1) state)."""
     def __init__(self, d_model: int, kernel_size: int = 4):
@@ -31,11 +37,12 @@ class MorphodynamicChimeraBlock(nn.Module):
     4. Fused CGL + Un-0 Modular-Sparse Chimera Field (3-tap grouped Conv1d)
     5. Fused SwiGLU Channel Mixer + Sandwich RMSNorms
     """
-    def __init__(self, d_model=1024, osc_dim=8, n_modules=8, d_mem=256, mimo_rank=4, chunk_size=64):
+    def __init__(self, d_model=1024, osc_dim=8, n_modules=8, d_mem=256, mimo_rank=4, chunk_size=64, amplitude=False):
         super().__init__()
         assert mimo_rank == 4
         assert d_model % osc_dim == 0 and d_model % n_modules == 0
         self.d_model = d_model
+        self.amplitude = amplitude
         self.osc_dim = osc_dim
         self.n_osc = d_model // osc_dim
         self.n_modules = n_modules
@@ -45,10 +52,10 @@ class MorphodynamicChimeraBlock(nn.Module):
         self.width = min(64, d_model // mimo_rank)
         assert d_model % (self.width * mimo_rank) == 0 and self.width % 2 == 0
 
-        self.norm1 = nn.RMSNorm(d_model)
-        self.norm2 = nn.RMSNorm(d_model)
-        self.norm3 = nn.RMSNorm(d_model)
-        self.norm4 = nn.RMSNorm(d_model)
+        self.norm1 = AlignedRMSNorm(d_model)
+        self.norm2 = AlignedRMSNorm(d_model)
+        self.norm3 = AlignedRMSNorm(d_model)
+        self.norm4 = AlignedRMSNorm(d_model)
 
         # 1. Local wave frontend
         self.wave_front = DoubleGatedWaveFrontend(d_model, kernel_size=4)
@@ -104,27 +111,30 @@ class MorphodynamicChimeraBlock(nn.Module):
         value = h.reshape(b, t, g, r, n)
         state = h.new_zeros((b, g, n, n), dtype=torch.float32)
         outputs = []
-        for i in range(0, t, self.chunk_size):
-            sl = slice(i, i + self.chunk_size)
-            p = log_a[:, :, sl].cumsum(-1)
+        # Split once so backward concatenates chunks instead of expanding
+        # every slice gradient back to the full sequence length.
+        chunks = zip(log_a.split(self.chunk_size, 2), key.split(self.chunk_size, 1),
+                     query.split(self.chunk_size, 1), value.split(self.chunk_size, 1))
+        for index, (log_chunk, k, q, v) in enumerate(chunks):
+            p = log_chunk.cumsum(-1)
             length = p.size(-1)
             decay = (p.unsqueeze(-1) - p.unsqueeze(-2)).tril().exp().tril()
             # Read H_t, so only half the current injection contributes.
             decay = decay - 0.5 * torch.eye(length, device=h.device)
-            k, q, v = [z[:, sl].transpose(1, 2).flatten(2, 3) for z in (key, query, value)]
+            k, q, v = [z.transpose(1, 2).flatten(2, 3) for z in (k, q, v)]
             scores = (q @ k.mT).reshape(b, g, length, r, length, r)
             scores = (scores * decay.to(q.dtype)[:, :, :, None, :, None]).reshape(b, g, length * r, length * r)
             prev = (q @ state.to(q.dtype)).reshape(b, g, length, r, n)
             out = prev * p.exp().to(q.dtype)[..., None, None] + (scores @ v).reshape_as(prev)
             outputs.append(out.transpose(1, 2).reshape(b, length, d))
-            if i + length < t:
+            if (index + 1) * self.chunk_size < t:
                 last = p[:, :, -1:]
                 weights = (last - p).exp().to(v.dtype).repeat_interleave(r, -1)
                 state = last.exp().unsqueeze(-1) * state + (k.mT @ (weights.unsqueeze(-1) * v)).float()
         y = torch.cat(outputs, 1)
         return self.mimo_out(torch.cat((F.silu(y), y), -1))
 
-    def apical_basal_memory(self, h, W_mem=None):
+    def apical_basal_memory(self, h, W_mem=None, valid=None):
         """Solve the strictly causal system of delta errors within each chunk.
         Each row of updates is eta_i times its pre-write prediction error.
         """
@@ -134,15 +144,16 @@ class MorphodynamicChimeraBlock(nn.Module):
         gates = self.gate_proj(h).float().sigmoid()
         alpha = (0.05 * gates[..., :1]).clamp_min(0.002)
         eta = 0.30 * gates[..., 1:]
+        if valid is not None:
+            alpha = alpha * valid
+            eta = eta * valid
         if W_mem is None:
             W_mem = h.new_zeros((b, self.d_mem, self.d_mem), dtype=torch.float32)
         W_mem = W_mem.float()
         outputs = []
-        for i in range(0, t, self.chunk_size):
-            sl = slice(i, i + self.chunk_size)
-            kc, vc, qc = k[:, sl], v[:, sl], q[:, sl]
-            e = eta[:, sl]
-            log_decay = torch.log1p(-alpha[:, sl])
+        chunks = (z.split(self.chunk_size, 1) for z in (k, v, q, eta, alpha))
+        for kc, vc, qc, e, a in zip(*chunks):
+            log_decay = torch.log1p(-a)
             p = log_decay.cumsum(1)
             before = p - log_decay
             w = W_mem.to(k.dtype)
@@ -157,7 +168,7 @@ class MorphodynamicChimeraBlock(nn.Module):
             outputs.append(p.exp().to(k.dtype) * (qc @ w.mT) + scores @ updates.to(k.dtype))
         return self.mem_out(torch.cat(outputs, 1)), W_mem
 
-    def chimera_step(self, x: torch.Tensor, c_field: torch.Tensor, valid=None):
+    def chimera_step(self, x: torch.Tensor, c_field: torch.Tensor, valid=None, radius=None):
         B, T, M, N = x.shape
         xf = x.reshape(B, T, M * N)
         mod_c = self.mod_frust_conv(xf.transpose(1, 2)).transpose(1, 2)
@@ -180,11 +191,19 @@ class MorphodynamicChimeraBlock(nn.Module):
         rot = torch.einsum("mij,btmj->btmi", omega, x)
         sq_norm = (x * x).sum(dim=-1, keepdim=True)
         cubic_sat = -F.softplus(self.cgl_gamma).to(x.dtype) * (sq_norm - 1.0) * x
+        if radius is not None:
+            cubic_sat = 0.
         tang = y - (y * x).sum(dim=-1, keepdim=True) * x
 
         dt = torch.clamp(self.step_size, 0.05, 0.65)
         x_next = F.normalize(x + dt * (rot + cubic_sat + tang), dim=-1, eps=1e-6)
 
+        if radius is not None:
+            # Exact radial solution of dr/dt = gamma*r*(1-r^2).
+            decay = torch.exp(-2 * dt * F.softplus(self.cgl_gamma))
+            r2 = radius.float().square()
+            gain = torch.rsqrt(decay + (1 - decay) * r2)
+            x_next = x_next * (radius * gain).to(x.dtype)
         if valid is not None:
             x_next = x_next.masked_fill(~valid.unsqueeze(-1), 0)
         order_r = (x_next.sum(1) / count).norm(dim=-1).mean()
@@ -193,11 +212,13 @@ class MorphodynamicChimeraBlock(nn.Module):
     def forward(self, h: torch.Tensor, W_mem=None, valid=None):
         h = h + self.wave_front(self.norm1(h))
         h = h + self.complex_rotary_mimo(self.norm2(h))
-        mem_bias, W_mem = self.apical_basal_memory(self.norm3(h), W_mem=W_mem)
+        mem_bias, W_mem = self.apical_basal_memory(self.norm3(h), W_mem=W_mem, valid=valid)
 
         B, T, D = h.shape
-        x = F.normalize(h.view(B, T, self.n_osc, self.osc_dim), dim=-1, eps=1e-6)
-        x, order_r = self.chimera_step(x, mem_bias, valid=valid)
+        grouped = h.view(B, T, self.n_osc, self.osc_dim)
+        radius = grouped.float().norm(dim=-1, keepdim=True) if self.amplitude else None
+        x = F.normalize(grouped, dim=-1, eps=1e-6)
+        x, order_r = self.chimera_step(x, mem_bias, valid=valid, radius=radius)
         h = x.reshape(B, T, D)
 
         gate, val = self.w_gate_val(self.norm4(h)).chunk(2, dim=-1)
@@ -207,15 +228,30 @@ class MorphodynamicChimeraBlock(nn.Module):
 
 class PHONONOmega196M(nn.Module):
     """Exact 195,861,040-parameter Linux-optimized PHONON-Omega substrate."""
-    def __init__(self, d_model=1024, n_layers=12, patch_size=4, d_mem=256, chunk_size=64):
+    def __init__(self, d_model=1024, n_layers=12, patch_size=4, d_mem=256, chunk_size=64, amplitude=False):
         super().__init__()
         self.d_model = d_model
         self.patch_size = patch_size
         self.byte_emb = nn.Embedding(256, d_model // patch_size)
         self.patch_in = nn.Linear(d_model, d_model, bias=False)
-        self.blocks = nn.ModuleList([MorphodynamicChimeraBlock(d_model=d_model, d_mem=d_mem, chunk_size=chunk_size) for _ in range(n_layers)])
-        self.norm_f = nn.RMSNorm(d_model)
+        self.blocks = nn.ModuleList([MorphodynamicChimeraBlock(d_model=d_model, d_mem=d_mem, chunk_size=chunk_size, amplitude=amplitude) for _ in range(n_layers)])
+        # The rank-four rotary residual amplifies gradients through deep stacks.
+        # Scale only initial weights. Loading a checkpoint overwrites them.
+        if n_layers > 2:
+            with torch.no_grad():
+                for block in self.blocks:
+                    block.mimo_out.weight.div_(block.rank * (2 * n_layers) ** 0.5)
+        self.norm_f = AlignedRMSNorm(d_model)
         self.patch_out = nn.Linear(d_model, patch_size * 256, bias=False)
+
+        self._compiled_blocks = None
+
+    def set_compilation(self, enabled):
+        # Store callables separately to preserve module registration and keys.
+        self._compiled_blocks = tuple(
+            torch.compile(block, mode="max-autotune-no-cudagraphs")
+            for block in self.blocks
+        ) if enabled else None
 
     def encode_bytes(self, byte_ids: torch.Tensor) -> torch.Tensor:
         B, L = byte_ids.shape
@@ -232,7 +268,7 @@ class PHONONOmega196M(nn.Module):
         valid = byte_ids.view(byte_ids.size(0), -1, self.patch_size).ne(1).any(-1, keepdim=True)
         h = h.masked_fill(~valid, 0)
         new_W, order_rs = [], []
-        for idx, blk in enumerate(self.blocks):
+        for idx, blk in enumerate(self._compiled_blocks or self.blocks):
             w_in = None if W_states is None else W_states[idx]
             do_ckpt = self.training and (
                 ckpt_mode == "full" or (ckpt_mode == "half" and idx % 2 == 1)
@@ -250,22 +286,40 @@ class PHONONOmega196M(nn.Module):
         return logits, new_W, torch.stack(order_rs).mean()
 
 
-def denoise(model, ctx, tgt, ckpt_mode="half", noise=None):
+def training_mask(valid, noise):
+    """Redirect empty draws to a uniform singleton with importance correction."""
+    p = noise[:, None]
+    chosen = (torch.rand_like(valid, dtype=noise.dtype) < p) & valid
+    n = valid.sum(1).clamp_min(1)
+    rank = (torch.rand_like(noise) * n).long() + 1
+    fallback = valid & (valid.cumsum(1) == rank[:, None])
+    chosen = chosen | (~chosen.any(1, keepdim=True) & fallback)
+    # Singleton probability changes from p*(1-p)^(n-1) to
+    # (p + (1-p)/n)*(1-p)^(n-1). Larger masks are unchanged.
+    correction = torch.where(chosen.sum(1) == 1, noise / (noise + (1-noise)/n), 1.)
+    return chosen, correction
+
+
+def denoise(model, ctx, tgt, ckpt_mode="half", noise=None, states_in=None):
     """Return weighted loss, telemetry, masked NLL and sampled ELBO term."""
     b, length = tgt.shape
     patch = model.patch_size
     if noise is None:
         u = (torch.arange(b, device=tgt.device) + torch.rand((), device=tgt.device)) / b
         noise = 0.1 + 0.9 * u
-    mask = torch.rand(b, length // patch, device=tgt.device) < noise[:, None]
+    if model.training:
+        mask, correction = training_mask(tgt.view(b, -1, patch).ne(0).any(-1), noise)
+    else:
+        mask = torch.rand(b, length // patch, device=tgt.device) < noise[:, None]
+        correction = 1.
     mask = mask.repeat_interleave(patch, 1) & tgt.ne(0)
     seq = torch.cat((ctx, tgt.masked_fill(mask, 0)), 1)
-    logits, states, order = model(seq, ckpt_mode=ckpt_mode, read_bytes=length)
+    logits, states, order = model(seq, W_states=states_in, ckpt_mode=ckpt_mode, read_bytes=length)
     ce = F.cross_entropy(logits.transpose(1, 2), tgt, reduction="none")
     nll = (ce * mask).sum(1)
     counts = mask.sum(1)
-    loss = (noise.reciprocal().clamp_max(5) * nll / counts.clamp_min(1)).mean()
+    loss = (correction * noise.reciprocal().clamp_max(5) * nll / counts.clamp_min(1)).mean()
     with torch.no_grad():
         norm = torch.stack([w.norm(dim=(-2, -1)).mean() for w in states]).mean()
-        elbo = (nll / noise / tgt.ne(0).sum(1).clamp_min(1)).mean()
+        elbo = (correction * nll / noise / tgt.ne(0).sum(1).clamp_min(1)).mean()
     return loss, order.detach(), norm, nll.detach().sum(), counts.sum(), elbo

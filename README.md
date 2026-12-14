@@ -4,6 +4,8 @@ A single-GPU conversational model with 195,861,040 parameters. It reads UTF-8
 in four-byte patches and generates replies by unmasking patches in parallel.
 Training data and weights are supplied separately.
 
+See the [progress report](docs/progress.md) for verified results, open issues and next steps.
+
 ## Setup
 
 Run from the project root with uv and a CUDA-compatible PyTorch build.

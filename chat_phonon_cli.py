@@ -13,6 +13,8 @@ def main():
     p.add_argument("--steps", type=int, default=10)
     p.add_argument("--waves", type=int, default=4)
     p.add_argument("--temperature", type=float, default=0.85)
+    p.add_argument("--utf8", action="store_true", help="Constrain committed bytes to valid UTF-8")
+    p.add_argument("--early-exit", action="store_true", help="Stop refining a completed prefix")
     a = p.parse_args()
     device = torch.device(a.device)
     model = inference(a.checkpoint, device)
@@ -32,7 +34,7 @@ def main():
             continue
         row = prompt(("\x02" if state is None else "") + f"A: {msg}\nB: ", device)
         reply, state = settle_reply_wave(model, row, state, n_steps=a.steps,
-                                       temperature=a.temperature, max_waves=a.waves)
+                                       temperature=a.temperature, max_waves=a.waves, utf8=a.utf8, early_exit=a.early_exit)
         print("PHONON:", reply)
 
 

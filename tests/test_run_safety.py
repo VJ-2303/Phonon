@@ -171,3 +171,48 @@ class ResumeOptionsTests(unittest.TestCase):
         self.assertEqual((a.break_minutes, a.rest_seconds), (30, 60))
         self.assertEqual((a.phase, a.total_steps, a.eval_every), ("core", 12, 0))
         self.assertEqual(a.batch_size * a.grad_accum, 64)
+
+
+class ThermalGuardTests(unittest.TestCase):
+    def test_cooldown_excludes_only_rest_time(self):
+        from phonon.run_safety import ThermalGuard
+        ticks = [0.]
+        now = lambda: ticks[0]
+        clock = ActiveClock(now=now)
+        read = Mock(side_effect=[74, 78, 79, 65])
+        sync = Mock()
+        guard = ThermalGuard(read, now, lambda seconds: ticks.__setitem__(0, now() + seconds))
+        guard.check(clock, Mock(), sync)
+        guard.check(clock, Mock(), sync)
+        read.assert_called_once()
+        ticks[0] += 3
+        guard.check(clock, Mock(), sync)
+        sync.assert_called_once()
+        self.assertEqual(guard.peak, 79)
+        self.assertEqual(clock.elapsed, 3)
+        self.assertEqual(clock.cycle, 3)
+
+    def test_missing_reading_during_cooldown_stops_run(self):
+        from phonon.run_safety import ThermalGuard
+        guard = ThermalGuard(Mock(side_effect=[80, None]), sleep=Mock())
+        with self.assertRaises(RuntimeError):
+            guard.check(ActiveClock(), Mock(), Mock())
+
+
+class CompileSafetyTests(unittest.TestCase):
+    def test_compile_is_profile_only(self):
+        from train_phonon_linux import options, training_settings, restore_options
+        args = ["--data", "dataset"]
+        default = options(args)
+        self.assertFalse(default.compile_core)
+        old = training_settings(default)
+        self.assertNotIn("compile_core", old)
+        restored = options(["--resume", "old.pt"])
+        restore_options(restored, {"settings": old}, ["--resume", "old.pt"])
+        self.assertFalse(restored.compile_core)
+        with unittest.mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                options(args + ["--compile-core"])
+            with self.assertRaises(SystemExit):
+                options(args + ["--compile-core", "--profile-steps", "3", "--phase", "long"])
+        self.assertTrue(options(args + ["--compile-core", "--profile-steps", "3"]).compile_core)

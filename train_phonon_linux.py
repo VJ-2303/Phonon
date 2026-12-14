@@ -10,7 +10,7 @@ from pathlib import Path
 from phonon.config import CONFIGS
 from phonon.data import Dialogue, loader
 from phonon.run_safety import (
-    ActiveClock, Checkpoints, MIB, check_space, run_directory, temperature, training_log,
+    ActiveClock, Checkpoints, ThermalGuard, MIB, check_space, run_directory, temperature, training_log,
 )
 
 
@@ -24,7 +24,10 @@ def options(argv=None):
     p.add_argument("--phase", choices=["auto", "core", "long", "nca"], default="auto")
     p.add_argument("--ckpt-mode", choices=["half", "full", "none"], default="half")
     p.add_argument("--enable-fp8", action="store_true")
-    p.add_argument("--eager", action="store_true")
+    execution = p.add_mutually_exclusive_group()
+    execution.add_argument("--eager", action="store_true", help="Use eager execution (default)")
+    execution.add_argument("--compile-core", action="store_true",
+                           help="Experimental compiled core for profiles only. May produce non-finite gradients.")
     group = p.add_mutually_exclusive_group()
     group.add_argument("--resume", nargs="?", const="auto", metavar="auto|PATH",
                        help="Verify latest.pt and fall back to previous.pt, or specify a path")
@@ -46,6 +49,9 @@ def options(argv=None):
     p.add_argument("--hours", type=float, help="Use elapsed time instead of a step budget")
     p.add_argument("--pause-hours", type=float, help="Save latest.pt and exit at this elapsed hour")
     a = p.parse_args(argv)
+    if a.compile_core and (not a.profile_steps or a.phase == "long" or a.device != "cuda"
+                           or a.ctx_bytes + a.tgt_bytes > 2048):
+        p.error("--compile-core requires a CUDA core profile with at most 2048 input bytes")
     if a.profile_steps:
         if a.resume or a.hours or a.pause_step or a.profile_steps < 3:
             p.error("Use at least three profile steps without resume, hours or pause-step")
@@ -112,7 +118,7 @@ OPERATIONS = {
 
 def training_settings(args):
     operational = OPERATIONS | {
-        "pause_hours", "pause_step", "out_dir", "resume", "init", "nca_init", "profile_steps"
+        "pause_hours", "pause_step", "out_dir", "resume", "init", "nca_init", "profile_steps", "compile_core"
     }
     return {k: v for k, v in vars(args).items() if k not in operational}
 
@@ -142,7 +148,7 @@ def restore_options(a, saved, argv):
 def train(a, log, stop):
     import torch
     from phonon.validation import validate
-    from phonon.optimizer import HybridTurboMuonAdamW, maybe_enable_fp8_linear
+    from phonon.optimizer import HybridTurboMuonAdamW, maybe_enable_fp8_linear, layer_gradient_norms
     from phonon.model import PHONONOmega196M, denoise
     from phonon.runtime import amp, load, transfer
 
@@ -181,11 +187,7 @@ def train(a, log, stop):
     raw.to(device)
     if a.enable_fp8:
         maybe_enable_fp8_linear(raw)
-    compile_on = cuda and not a.eager
-    if compile_on:
-        for block in raw.blocks:
-            block.compile(mode="max-autotune-no-cudagraphs")
-    opt = HybridTurboMuonAdamW(raw, compile_step=compile_on)
+    opt = HybridTurboMuonAdamW(raw)
     params = sum(p.numel() for p in raw.parameters())
     # FP32 weights, BF16 Muon momentum, two FP32 Adam moments and archive overhead.
     adam_count = sum(p.numel() for pg in opt.adam.param_groups for p in pg["params"])
@@ -240,7 +242,16 @@ def train(a, log, stop):
     budget = a.hours * 3600 if a.hours else None
     last = clock.elapsed
     phase = stream = None
-    processed = hot = 0
+    processed = 0
+    clipped = torch.zeros((), device=device)
+    since_log = 0
+    guard = ThermalGuard()
+
+    def check_temperature():
+        if cuda:
+            guard.check(clock, log, torch.cuda.synchronize)
+        return stop.requested or clock.due
+
     gate = elapsed >= 24 * 3600
     while (clock.elapsed < budget if budget else step < a.total_steps):
         if clock.due and not stop.requested:
@@ -254,6 +265,13 @@ def train(a, log, stop):
         if phase != long:
             stream = None
             phase = long
+            if cuda:
+                # The full 8192-byte compiled backward produced non-finite
+                # gradients. Keep both model and optimizer eager for long runs.
+                compile_on = a.compile_core and not long
+                raw.set_compilation(compile_on)
+                opt.set_compilation(compile_on)
+                log.info("Execution mode %s", "compiled" if compile_on else "eager")
             batch = 1 if long else a.batch_size
             ctx = a.long_bytes - a.tgt_bytes if long else a.ctx_bytes
             bytes_per_step = a.grad_accum * a.batch_size * (a.ctx_bytes + a.tgt_bytes)
@@ -270,6 +288,7 @@ def train(a, log, stop):
         opt.set_lr_scale(scale)
         totals = torch.zeros(5, device=device)
         for _ in range(accum):
+            check_temperature()
             row = next(stream).to(device, dtype=torch.long, non_blocking=True)
             with amp(device):
                 loss, r, w, nll, count, _ = denoise(raw, row[:, :ctx], row[:, ctx:], mode)
@@ -277,7 +296,11 @@ def train(a, log, stop):
             totals += torch.stack((loss.detach(), r, w, nll, count))
             samples += batch
             processed += row.numel()
+        log_step = step == 0 or (step + 1) % a.log_every == 0
+        layer_norms = layer_gradient_norms(raw) if log_step else None
         grad = torch.nn.utils.clip_grad_norm_(raw.parameters(), 1., error_if_nonfinite=True)
+        clipped += grad > 1.
+        since_log += 1
         opt.step()
         step += 1
         elapsed = clock.elapsed
@@ -295,20 +318,22 @@ def train(a, log, stop):
             now = clock.elapsed
             r, w = r / accum, w / accum
             temp = temperature() if cuda else None
-            hot = hot + 1 if temp and temp > 83 else 0
             alarm_steps = alarm_steps + a.log_every if r > 0.85 else 0
             stats = dict(step=step, hours=elapsed / 3600, loss=loss / accum,
                          masked_bpb=nll / max(count, 1) / math.log(2),
                          order=r, memory=w, grad=float(grad), bytes_s=processed / max(now - last, 1e-6),
                          lr_scale=opt.lr_scale, peak_gb=torch.cuda.max_memory_allocated() / 1e9 if cuda else 0,
-                         reserved_gb=torch.cuda.memory_reserved() / 1e9 if cuda else 0, temp=temp)
+                         reserved_gb=torch.cuda.memory_reserved() / 1e9 if cuda else 0, temp=temp, sampled_peak_c=guard.peak)
+            stats["clip_fraction"] = clipped.item() / since_log
+            if layer_norms is not None:
+                stats["layer_grad"] = layer_norms.tolist()
+            clipped.zero_()
+            since_log = 0
             last, processed = now, 0
             if alarm_steps >= 500:
                 log.warning("High synchrony. Inspect inhibitory coupling.")
             if w > 25:
                 log.warning("Large memory norm. Inspect write gate.")
-            if hot >= 2:
-                log.warning("Sustained temperature above 83 C")
             if at_gate:
                 log.info("24-hour stability gate %s", 0.30 <= r <= 0.65 and w < 15)
             log.info(json.dumps(stats))
@@ -327,7 +352,7 @@ def train(a, log, stop):
         if evaluate_now and not stop.requested:
             opt.zero_grad()
             results = validate(raw, a.data, ctx, a.tgt_bytes, batch, a.eval_batches, device, long,
-                               cancelled=lambda: stop.requested or clock.due)
+                               cancelled=check_temperature)
             if results is not None:
                 log.info(json.dumps(dict(step=step, **results)))
             else:

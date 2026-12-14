@@ -172,8 +172,11 @@ class ActiveClock:
 
 class ThermalGuard:
     """Sample between microbatches. A hot GPU must cool before work resumes."""
-    def __init__(self, read=temperature, now=time.monotonic, sleep=time.sleep):
+    def __init__(self, read=temperature, now=time.monotonic, sleep=time.sleep, high=85, low=75):
+        if not 0 < low < high:
+            raise ValueError("Invalid thermal guard thresholds")
         self.read, self.now, self.sleep = read, now, sleep
+        self.high, self.low = high, low
         self.next_check = 0.
         self.peak = None
         self.warned = False
@@ -189,12 +192,12 @@ class ThermalGuard:
                 self.warned = True
             return
         self.peak = max(self.peak or 0, temp)
-        if temp < 78:
+        if temp < self.high:
             return
         synchronize()
-        log.warning("GPU at %d C, pausing until at most 65 C", temp)
+        log.warning("GPU at %d C, pausing until at most %d C", temp, self.low)
         start = self.now()
-        while temp > 65:
+        while temp > self.low:
             self.sleep(2)
             temp = self.read()
             if temp is None or self.now() - start >= 180:

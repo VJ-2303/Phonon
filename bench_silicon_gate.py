@@ -62,7 +62,7 @@ def main():
     print(f"Device copy bandwidth   : {bw:6.1f} GB/s")
 
     clock = ActiveClock()
-    guard = ThermalGuard()
+    guard = ThermalGuard(high=78, low=65)
     start = time.monotonic()
     peak = None
     while clock.elapsed < args.seconds:

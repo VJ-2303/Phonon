@@ -30,6 +30,13 @@ excludes two warmup updates from the final throughput measurement.
 BF16 is the default. Optional `--enable-fp8` requires compatible torchao.
 Training defaults to eager execution. Use `--workers 0` to debug data loading.
 
+The optimizer (`HybridTurboMuonAdamW` in `phonon/optimizer.py`) uses calibrated
+Muon on internal matrix weights (`lr_muon=6e-4`, `wd_muon=0.1`), routes
+`patch_in`, `patch_out`, `mimo_out` and vector/scalar parameters to AdamW
+(`lr_adam=6e-4`, `wd=0.01`, with `mimo_out` LR scaled by
+`1 / (rank * sqrt(2 * n_layers))` when `len(blocks) > 2`), and clips Muon and
+AdamW groups independently (`clip_gradients`).
+
 ```bash
 python train_phonon_linux.py --data data/dialogue --hours 120 --out-dir runs/main
 ```
@@ -44,8 +51,8 @@ Follow the rotating log with `tail -F runs/main/train.log`. The current log
 and two backups occupy about 24 MiB at most.
 
 On CUDA, the trainer also polls temperature between microbatches and
-validation batches, at most once every two seconds. At 78°C it drains
-queued work and pauses until a reading of 65°C or lower. These pauses
+validation batches, at most once every two seconds. At 85°C it drains
+queued work and pauses until a reading of 75°C or lower. These pauses
 are excluded from active time and throughput. Polling cannot interrupt
 a kernel or compilation. If the sensor is unavailable before a pause,
 the trainer warns and retains scheduled breaks. A lost reading during a

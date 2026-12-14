@@ -179,24 +179,36 @@ class ThermalGuardTests(unittest.TestCase):
         ticks = [0.]
         now = lambda: ticks[0]
         clock = ActiveClock(now=now)
-        read = Mock(side_effect=[74, 78, 79, 65])
+        read = Mock(side_effect=[84, 85, 86, 75])
         sync = Mock()
         guard = ThermalGuard(read, now, lambda seconds: ticks.__setitem__(0, now() + seconds))
+        self.assertEqual((guard.high, guard.low), (85, 75))
         guard.check(clock, Mock(), sync)
         guard.check(clock, Mock(), sync)
         read.assert_called_once()
         ticks[0] += 3
         guard.check(clock, Mock(), sync)
         sync.assert_called_once()
-        self.assertEqual(guard.peak, 79)
+        self.assertEqual(guard.peak, 86)
         self.assertEqual(clock.elapsed, 3)
         self.assertEqual(clock.cycle, 3)
 
     def test_missing_reading_during_cooldown_stops_run(self):
         from phonon.run_safety import ThermalGuard
-        guard = ThermalGuard(Mock(side_effect=[80, None]), sleep=Mock())
+        guard = ThermalGuard(Mock(side_effect=[86, None]), sleep=Mock())
         with self.assertRaises(RuntimeError):
             guard.check(ActiveClock(), Mock(), Mock())
+
+    def test_custom_and_invalid_thresholds(self):
+        from phonon.run_safety import ThermalGuard
+        with self.assertRaises(ValueError):
+            ThermalGuard(high=75, low=75)
+        ticks = [0.]
+        clock = ActiveClock(now=lambda: ticks[0])
+        guard = ThermalGuard(Mock(side_effect=[78, 65]), lambda: ticks[0],
+                             lambda seconds: ticks.__setitem__(0, ticks[0] + seconds), high=78, low=65)
+        guard.check(clock, Mock(), Mock())
+        self.assertEqual(guard.peak, 78)
 
 
 class CompileSafetyTests(unittest.TestCase):

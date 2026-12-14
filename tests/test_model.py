@@ -73,6 +73,32 @@ class ModelTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(layer.weight).all())
         self.assertFalse(torch.equal(old, layer.weight))
 
+    def test_muon_exclusions_and_group_clipping(self):
+        with torch.device("meta"):
+            full = PHONONOmega196M()
+        opt_full = HybridTurboMuonAdamW(full)
+        self.assertEqual(len(opt_full.adam.param_groups), 2)
+        self.assertAlmostEqual(
+            opt_full.adam.param_groups[1]["base_lr"],
+            opt_full.base_lr_adam / (4 * (24 ** 0.5)),
+        )
+        muon_ids = {id(p) for ps in opt_full.shape_buckets.values() for p in ps}
+        self.assertNotIn(id(full.patch_in.weight), muon_ids)
+        self.assertNotIn(id(full.patch_out.weight), muon_ids)
+        self.assertNotIn(id(full.blocks[0].mimo_out.weight), muon_ids)
+
+        model = PHONONOmega196M(**dict(CONFIGS["tiny"], n_layers=4))
+        opt = HybridTurboMuonAdamW(model)
+        opt.set_lr_scale(0.5)
+        self.assertAlmostEqual(opt.adam.param_groups[0]["lr"], 3e-4)
+        self.assertAlmostEqual(opt.adam.param_groups[1]["lr"], 3e-4 / (4 * (8 ** 0.5)))
+        model.byte_emb.weight.grad = torch.full_like(model.byte_emb.weight, 1e-3)
+        model.blocks[0].mimo_out.weight.grad = torch.full_like(model.blocks[0].mimo_out.weight, 100.0)
+        total = opt.clip_gradients(1.0)
+        self.assertGreater(total.item(), 100.0)
+        # Main AdamW parameters keep their uncrushed gradient when mimo_out spikes.
+        self.assertAlmostEqual(model.byte_emb.weight.grad.norm().item(), (256 * 64 // 4) ** 0.5 * 1e-3, places=5)
+
     def test_chat(self):
         model = PHONONOmega196M(**CONFIGS["tiny"]).eval()
         text, states = settle_reply_wave(model, prompt("hi", "cpu"), None, 16, 3, 0, 2)

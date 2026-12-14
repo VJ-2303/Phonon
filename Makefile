@@ -13,6 +13,8 @@ check: test
 	bash -n smoke.sh
 	$(PYTHON) train_phonon_linux.py --help >/dev/null
 	$(PYTHON) prepare_dialogue.py --help >/dev/null
+	$(PYTHON) build_pilot.py --help >/dev/null
+	$(PYTHON) build_corpus.py --help >/dev/null
 
 smoke:
 	./smoke.sh

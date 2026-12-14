@@ -4,7 +4,8 @@ A single-GPU conversational model with 195,861,040 parameters. It reads UTF-8
 in four-byte patches and generates replies by unmasking patches in parallel.
 Training data and weights are supplied separately.
 
-See the [progress report](docs/progress.md) for verified results, open issues and next steps.
+See the [progress report](docs/progress.md), [open corpus guide](docs/corpus.md)
+and [Step 7 report](docs/step7.md) for verified results, open issues and next steps.
 
 ## Setup
 
@@ -21,7 +22,7 @@ make smoke
 
 ## Workflow
 
-1. [Prepare dialogue shards](docs/data.md) from UTF-8 exports.
+1. [Prepare dialogue shards](docs/data.md) from UTF-8 exports or build the [open multi-tier corpus](docs/corpus.md).
 2. [Profile, train and resume](docs/training.md) on the RTX 2000 Ada.
 3. [Evaluate and chat](docs/training.md#evaluate-and-chat) with the final weights.
 

@@ -298,7 +298,7 @@ def train(a, log, stop):
             processed += row.numel()
         log_step = step == 0 or (step + 1) % a.log_every == 0
         layer_norms = layer_gradient_norms(raw) if log_step else None
-        grad = torch.nn.utils.clip_grad_norm_(raw.parameters(), 1., error_if_nonfinite=True)
+        grad = opt.clip_gradients(1.)
         clipped += grad > 1.
         since_log += 1
         opt.step()

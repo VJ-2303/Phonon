@@ -37,18 +37,28 @@ def turbo_newton_schulz4(G: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
 
 
 class HybridTurboMuonAdamW:
-    """Groups identical-shape 2D mixing matrices across layers for batched 4-step
-    Turbo-Muon spectral descent, paired with single-kernel CUDA AdamW(fused=True)."""
-    def __init__(self, model, lr_muon=3e-3, lr_adam=6e-4, wd=0.01, compile_step=False):
+    """Groups identical-shape 2D hidden matrices for Moonlight-scaled Turbo-Muon,
+    while keeping embeddings, head, scaled outputs and 1D/state parameters in AdamW."""
+    def __init__(self, model, lr_muon=6e-4, lr_adam=6e-4, wd=0.01, wd_muon=0.1, compile_step=False):
         self.set_compilation(compile_step)
         self.shape_buckets = defaultdict(list)
-        adam_params = []
-        exclude = ("byte_emb", "rot_damp", "gate_proj", "omega", "cgl_", "inhib_", "step_size", "norm")
+        adam_params, mimo_params = [], []
+        exclude = (
+            "byte_emb", "patch_in", "patch_out", "mimo_out", "rot_damp",
+            "gate_proj", "omega", "cgl_", "inhib_", "step_size", "norm",
+        )
+        blocks = getattr(model, "blocks", None)
+        depth_scale = (
+            1.0 / (blocks[0].rank * (2 * len(blocks)) ** 0.5)
+            if blocks is not None and len(blocks) > 2 else 1.0
+        )
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
             if p.ndim == 2 and not any(k in name for k in exclude) and min(p.shape) >= 128:
                 self.shape_buckets[tuple(p.shape)].append(p)
+            elif "mimo_out" in name and depth_scale < 1.0:
+                mimo_params.append(p)
             else:
                 adam_params.append(p)
 
@@ -60,10 +70,16 @@ class HybridTurboMuonAdamW:
         self.base_lr_adam = lr_adam
         self.lr_scale = 1.0
         self.wd = wd
+        self.wd_muon = wd_muon
         self.beta = 0.95
-        self.adam = torch.optim.AdamW(
-            adam_params, lr=lr_adam, betas=(0.9, 0.95), weight_decay=wd, fused=adam_params[0].is_cuda
-        )
+        groups = []
+        if adam_params:
+            groups.append({"params": adam_params, "lr": lr_adam, "base_lr": lr_adam})
+        if mimo_params:
+            mimo_lr = lr_adam * depth_scale
+            groups.append({"params": mimo_params, "lr": mimo_lr, "base_lr": mimo_lr})
+        use_fused = any(p.is_cuda for grp in groups for p in grp["params"])
+        self.adam = torch.optim.AdamW(groups, betas=(0.9, 0.95), weight_decay=wd, fused=use_fused)
 
     def set_compilation(self, enabled):
         self.transform = torch.compile(turbo_newton_schulz4) if enabled else turbo_newton_schulz4
@@ -71,7 +87,22 @@ class HybridTurboMuonAdamW:
     def set_lr_scale(self, scale: float):
         self.lr_scale = scale
         for pg in self.adam.param_groups:
-            pg["lr"] = self.base_lr_adam * scale
+            pg["lr"] = pg["base_lr"] * scale
+
+    @torch.no_grad()
+    def clip_gradients(self, max_norm: float = 1.0) -> torch.Tensor:
+        """Compute finite global pre-clip norm and clip Muon/AdamW groups independently."""
+        groups = [*self.shape_buckets.values(), *(pg["params"] for pg in self.adam.param_groups)]
+        norms = [torch.linalg.vector_norm(p.grad.detach()) for grp in groups for p in grp if p.grad is not None]
+        if not norms:
+            return torch.tensor(0.0)
+        total_norm = torch.linalg.vector_norm(torch.stack(norms))
+        if not torch.isfinite(total_norm):
+            raise RuntimeError("Non-finite gradient norm detected")
+        for grp in groups:
+            if any(p.grad is not None for p in grp):
+                torch.nn.utils.clip_grad_norm_(grp, max_norm)
+        return total_norm
 
     @torch.no_grad()
     def step(self):
@@ -82,7 +113,7 @@ class HybridTurboMuonAdamW:
             buf.mul_(self.beta).add_(grads, alpha=1.0 - self.beta)
             orth = self.transform(buf)
             rms_scale = 0.2 * (max(shape) ** 0.5)
-            torch._foreach_mul_(ps, 1.0 - lr_m * self.wd)
+            torch._foreach_mul_(ps, 1.0 - lr_m * self.wd_muon)
             torch._foreach_add_(ps, orth.float().unbind(), alpha=-lr_m * rms_scale)
         self.adam.step()
 
@@ -116,7 +147,7 @@ def maybe_enable_fp8_linear(model: torch.nn.Module):
 
 @torch.no_grad()
 def layer_gradient_norms(model):
-    """FP32 L2 norms before global clipping, collected only at log intervals."""
+    """FP32 L2 norms before clipping, collected only at log intervals."""
     return torch.stack([
         torch.linalg.vector_norm(torch.stack([
             torch.linalg.vector_norm(p.grad) for p in block.parameters() if p.grad is not None

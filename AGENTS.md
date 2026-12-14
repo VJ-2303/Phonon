@@ -14,11 +14,11 @@ includes historical code samples. Check the live implementation and
 | Model presets, architecture and loss | `phonon/config.py`, `phonon/model.py` |
 | Optimizers and optional FP8 | `phonon/optimizer.py` |
 | Checkpoint loading, precision and weight transfer | `phonon/runtime.py` |
-| Corpus filtering and indexed sampling | `prepare_dialogue.py`, `phonon/data.py` |
+| Corpus preparation, filtering and verification | `prepare_dialogue.py`, `build_pilot.py`, `build_corpus.py`, `verify_dialogue.py`, `phonon/data.py` |
 | Validation and generation | `phonon/validation.py`, `phonon/decoding.py` |
 | Evaluation and interactive entry points | `evaluate.py`, `chat_phonon_cli.py` |
 | GPU environment and measurements | `env_setup_linux.sh`, `bench_silicon_gate.py` |
-| Optional warm start | `generate_nca.py`, `compare_warmstart.py` |
+| Diagnostic experiments and warm start | `overfit_tiny.py`, `memory_experiment.py`, `generate_nca.py`, `compare_warmstart.py` |
 
 Keep shared functions in the package so CLI scripts can evolve independently.
 Keep `phonon/__init__.py` lightweight. Data preparation, training help and

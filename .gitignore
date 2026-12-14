@@ -1,0 +1,25 @@
+# Local tools and Python caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Private source data and prepared shards
+/exports/
+/data/
+*.jsonl
+*.bin
+*.idx
+*.long
+
+# Training outputs
+/runs/
+/checkpoints*/
+*.pt
+*.tmp
+train.log*
+.training.lock
+
+# Local session exports
+/codex-session-*.md
